@@ -202,28 +202,56 @@ app.post('/api/members/:id/login-credentials', requireAdmin, (req, res) => {
         const ph = hashPassword(password);
         db.query('SELECT id FROM AppUsers WHERE member_id = ?', [memberId], (e2, existing) => {
             if (e2) return res.status(500).json({ error: e2.message });
-            const finish = (queryErr) => {
-                if (!queryErr) {
+            const assignDietIfRequested = (loginErr) => {
+                if (loginErr) {
+                    if (loginErr.code === 'ER_DUP_ENTRY') {
+                        return res.status(400).json({ error: 'That email is already used by another account' });
+                    }
+                    return res.status(500).json({ error: loginErr.message });
+                }
+                const dietRaw = req.body.diet_id;
+                if (dietRaw === undefined || dietRaw === null || String(dietRaw).trim() === '') {
                     return res.status(201).json({
                         message: 'Login saved. This member can sign in with the email and password you set.',
                     });
                 }
-                if (queryErr.code === 'ER_DUP_ENTRY') {
-                    return res.status(400).json({ error: 'That email is already used by another account' });
+                const dietId = parseInt(dietRaw, 10);
+                if (Number.isNaN(dietId)) {
+                    return res.status(400).json({ error: 'diet_id must be a valid number' });
                 }
-                return res.status(500).json({ error: queryErr.message });
+                db.query('SELECT diet_id FROM DietPlans WHERE diet_id = ?', [dietId], (dErr, dRows) => {
+                    if (dErr) return res.status(500).json({ error: dErr.message });
+                    if (!dRows || dRows.length === 0) {
+                        return res.status(400).json({ error: 'Unknown diet plan — pick one from the list' });
+                    }
+                    db.query('DELETE FROM MemberDiet WHERE member_id = ?', [memberId], (delErr) => {
+                        if (delErr) return res.status(500).json({ error: delErr.message });
+                        db.query(
+                            'INSERT INTO MemberDiet (member_id, diet_id) VALUES (?, ?)',
+                            [memberId, dietId],
+                            (insErr) => {
+                                if (insErr) return res.status(500).json({ error: insErr.message });
+                                res.status(201).json({
+                                    message:
+                                        'Login saved and diet plan assigned. Member will see it after signing in.',
+                                });
+                            }
+                        );
+                    });
+                });
             };
+
             if (existing && existing.length > 0) {
                 db.query(
                     'UPDATE AppUsers SET email = ?, password_hash = ?, role = ?, member_id = ? WHERE member_id = ?',
                     [email, ph, 'member', memberId, memberId],
-                    finish
+                    assignDietIfRequested
                 );
             } else {
                 db.query(
                     'INSERT INTO AppUsers (email, password_hash, role, member_id) VALUES (?, ?, ?, ?)',
                     [email, ph, 'member', memberId],
-                    finish
+                    assignDietIfRequested
                 );
             }
         });
@@ -468,6 +496,14 @@ app.post('/api/membership-payment', requireAdmin, (req, res) => {
     }
     const mode = typeof req.body.mode === 'string' ? req.body.mode.trim() : '';
     const paymentDate = req.body.date || new Date().toISOString().split('T')[0];
+    let dietId = null;
+    const dietRaw = req.body.diet_id;
+    if (dietRaw !== undefined && dietRaw !== null && String(dietRaw).trim() !== '') {
+        dietId = parseInt(dietRaw, 10);
+        if (Number.isNaN(dietId)) {
+            return res.status(400).json({ error: 'diet_id must be a valid number' });
+        }
+    }
 
     if (Number.isNaN(memberId) || Number.isNaN(planId) || !mode) {
         return res.status(400).json({ error: 'member_id, plan_id, and mode are required' });
@@ -547,37 +583,81 @@ app.post('/api/membership-payment', requireAdmin, (req, res) => {
                                                 if (expErr) return rollbackWithError(expErr.message);
 
                                                 const finishTransaction = () => {
-                                                    connection.commit((commitErr) => {
-                                                        if (commitErr) return rollbackWithError(commitErr.message);
-                                                        connection.release();
-                                                        res.status(201).json({
-                                                            message: 'Payment done and plan activated',
-                                                            amount_charged: amount,
+                                                    const commitAndRespond = () => {
+                                                        connection.commit((commitErr) => {
+                                                            if (commitErr) return rollbackWithError(commitErr.message);
+                                                            connection.release();
+                                                            res.status(201).json({
+                                                                message: 'Payment done and plan activated',
+                                                                amount_charged: amount,
+                                                                diet_assigned: dietId !== null,
+                                                            });
                                                         });
+                                                    };
+
+                                                    if (dietId === null) return commitAndRespond();
+
+                                                    connection.query(
+                                                        'SELECT diet_id FROM DietPlans WHERE diet_id = ?',
+                                                        [dietId],
+                                                        (dietLookupErr, dietRows) => {
+                                                            if (dietLookupErr) return rollbackWithError(dietLookupErr.message);
+                                                            if (!dietRows || dietRows.length === 0) {
+                                                                return rollbackBadRequest(
+                                                                    'Diet plan not found — pick a valid diet from the list'
+                                                                );
+                                                            }
+                                                            connection.query(
+                                                                'DELETE FROM MemberDiet WHERE member_id = ?',
+                                                                [memberId],
+                                                                (mdDelErr) => {
+                                                                    if (mdDelErr) return rollbackWithError(mdDelErr.message);
+                                                                    connection.query(
+                                                                        'INSERT INTO MemberDiet (member_id, diet_id) VALUES (?, ?)',
+                                                                        [memberId, dietId],
+                                                                        (mdInsErr) => {
+                                                                            if (mdInsErr) {
+                                                                                if (isFkError(mdInsErr)) {
+                                                                                    return rollbackBadRequest(
+                                                                                        'Could not assign diet — check member exists'
+                                                                                    );
+                                                                                }
+                                                                                return rollbackWithError(mdInsErr.message);
+                                                                            }
+                                                                            commitAndRespond();
+                                                                        }
+                                                                    );
+                                                                }
+                                                            );
+                                                        }
+                                                    );
+                                                };
+
+                                                const assignTrainerThenFinish = () => {
+                                                    if (trainerId === null) return finishTransaction();
+
+                                                    connection.query('DELETE FROM MemberTrainer WHERE member_id = ?', [memberId], (trDeleteErr) => {
+                                                        if (trDeleteErr) return rollbackWithError(trDeleteErr.message);
+
+                                                        connection.query(
+                                                            'INSERT INTO MemberTrainer (member_id, trainer_id) VALUES (?, ?)',
+                                                            [memberId, trainerId],
+                                                            (trInsertErr) => {
+                                                                if (trInsertErr) {
+                                                                    if (isFkError(trInsertErr)) {
+                                                                        return rollbackBadRequest(
+                                                                            'Trainer not found — pick a trainer from the list or None'
+                                                                        );
+                                                                    }
+                                                                    return rollbackWithError(trInsertErr.message);
+                                                                }
+                                                                finishTransaction();
+                                                            }
+                                                        );
                                                     });
                                                 };
 
-                                                if (trainerId === null) return finishTransaction();
-
-                                                connection.query('DELETE FROM MemberTrainer WHERE member_id = ?', [memberId], (trDeleteErr) => {
-                                                    if (trDeleteErr) return rollbackWithError(trDeleteErr.message);
-
-                                                    connection.query(
-                                                        'INSERT INTO MemberTrainer (member_id, trainer_id) VALUES (?, ?)',
-                                                        [memberId, trainerId],
-                                                        (trInsertErr) => {
-                                                            if (trInsertErr) {
-                                                                if (isFkError(trInsertErr)) {
-                                                                    return rollbackBadRequest(
-                                                                        'Trainer not found — pick a trainer from the list or None'
-                                                                    );
-                                                                }
-                                                                return rollbackWithError(trInsertErr.message);
-                                                            }
-                                                            finishTransaction();
-                                                        }
-                                                    );
-                                                });
+                                                assignTrainerThenFinish();
                                             }
                                         );
                                     }
